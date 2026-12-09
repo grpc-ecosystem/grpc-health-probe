@@ -10,12 +10,12 @@ ARG BINARY_FROM=build
 
 # Root CAs for -tls without -tls-ca-cert. alpine's base image holds the bundle,
 # which is the same file on every architecture.
-FROM --platform=$BUILDPLATFORM alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS certs
+FROM --platform=$BUILDPLATFORM alpine:3.25.0@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS certs
 
 # Builds with the newer of the image's Go and go.mod's toolchain line, which
 # Go downloads if needed: the image's default GOTOOLCHAIN=local would ignore
 # go.mod. git lets go build stamp the commit and module version from .git.
-FROM --platform=$BUILDPLATFORM golang:1.27.4-alpine3.24@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS build
+FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine3.25@sha256:373193bcdbf03ded14f4fce730caddd5fd877bebf719d7829c50a75589e45c8d AS build
 RUN apk add --no-cache git
 WORKDIR /src
 COPY go.mod go.sum ./
