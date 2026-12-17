@@ -77,10 +77,20 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
+// probeGuard is how long runProbe lets the probe run. No test needs nearly as
+// much; it keeps a probe that never exits from blocking the test forever.
+const probeGuard = 10 * time.Second
+
 // runProbe runs the probe binary and returns its exit code and combined output.
+// It fails the test if the probe is still running after probeGuard.
 func runProbe(t *testing.T, args ...string) (code int, output string) {
 	t.Helper()
-	out, err := exec.Command(probeBin, args...).CombinedOutput()
+	ctx, cancel := context.WithTimeout(context.Background(), probeGuard)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, probeBin, args...).CombinedOutput()
+	if err != nil && ctx.Err() != nil {
+		t.Fatalf("probe still running after %v, killed it; output:\n%s", probeGuard, out)
+	}
 	if err == nil {
 		return 0, string(out)
 	}

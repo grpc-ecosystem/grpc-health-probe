@@ -73,6 +73,7 @@ func TestInvalidArguments(t *testing.T) {
 		{args: nil, want: "-addr not specified"},
 		{args: []string{"-addr", "x:1", "-connect-timeout", "0"}, want: "-connect-timeout must be greater than zero"},
 		{args: []string{"-addr", "x:1", "-rpc-timeout", "-1s"}, want: "-rpc-timeout must be greater than zero"},
+		{args: []string{"-addr", "x:1", "-drain-budget", "-1s"}, want: "-drain-budget must not be negative"},
 		{args: []string{"-addr", "x:1", "-tls-no-verify"}, want: "specified -tls-no-verify without specifying -tls"},
 		{args: []string{"-addr", "x:1", "-tls-ca-cert", "ca.pem"}, want: "specified -tls-ca-cert without specifying -tls"},
 		{args: []string{"-addr", "x:1", "-tls", "-tls-client-cert", "c.pem"}, want: "specified -tls-client-cert without specifying -tls-client-key"},
