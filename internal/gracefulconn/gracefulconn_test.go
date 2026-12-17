@@ -24,6 +24,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -407,4 +408,64 @@ func awaitSocketError(c net.Conn, timeout time.Duration) error {
 		time.Sleep(10 * time.Millisecond)
 	}
 	return nil
+}
+
+type spyCloseWriteConn struct {
+	net.Conn
+	closeWriteCalls      atomic.Int32
+	setReadDeadlineCalls atomic.Int32
+	readCalls            atomic.Int32
+	closeCalls           atomic.Int32
+}
+
+func (s *spyCloseWriteConn) CloseWrite() error {
+	s.closeWriteCalls.Add(1)
+	return nil
+}
+
+func (s *spyCloseWriteConn) SetReadDeadline(t time.Time) error {
+	s.setReadDeadlineCalls.Add(1)
+	return s.Conn.SetReadDeadline(t)
+}
+
+func (s *spyCloseWriteConn) Read(p []byte) (int, error) {
+	s.readCalls.Add(1)
+	return s.Conn.Read(p)
+}
+
+func (s *spyCloseWriteConn) Close() error {
+	s.closeCalls.Add(1)
+	return s.Conn.Close()
+}
+
+func TestClose_NonPositiveDrainLimitSkipsDrain(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		limit time.Duration
+	}{
+		{"zero", 0},
+		{"negative", -time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p1, p2 := net.Pipe()
+			defer p2.Close()
+			spy := &spyCloseWriteConn{Conn: p1}
+
+			if err := Wrap(spy, tc.limit).Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+			if got := spy.closeWriteCalls.Load(); got != 0 {
+				t.Errorf("CloseWrite called %d times, want 0", got)
+			}
+			if got := spy.setReadDeadlineCalls.Load(); got != 0 {
+				t.Errorf("SetReadDeadline called %d times, want 0", got)
+			}
+			if got := spy.readCalls.Load(); got != 0 {
+				t.Errorf("Read called %d times, want 0", got)
+			}
+			if got := spy.closeCalls.Load(); got != 1 {
+				t.Errorf("Close called %d times, want 1", got)
+			}
+		})
+	}
 }
