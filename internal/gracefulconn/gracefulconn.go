@@ -92,14 +92,21 @@ type closeWriter interface {
 // observe the peer's EOF, and the final close unblocks whatever remains.
 func (c *conn) Close() error {
 	c.once.Do(func() {
+		closeSocket := sync.OnceValue(c.Conn.Close)
 		if cw, ok := c.Conn.(closeWriter); ok {
 			// A failed CloseWrite means the socket is already dead; skip the wait.
 			if err := cw.CloseWrite(); err == nil {
-				_ = c.Conn.SetReadDeadline(time.Now().Add(c.drainTimeout))
+				// The caller shares the read deadline and may move it during the
+				// drain: grpc-go sets it a second ahead on every transport close,
+				// also when its reader fails. So a timer enforces the bound, and
+				// a deadline left from before must not cut the drain short.
+				_ = c.Conn.SetReadDeadline(time.Time{})
+				timer := time.AfterFunc(c.drainTimeout, func() { _ = closeSocket() })
 				_, _ = io.Copy(io.Discard, c.Conn)
+				timer.Stop()
 			}
 		}
-		c.closeErr = c.Conn.Close()
+		c.closeErr = closeSocket()
 	})
 	return c.closeErr
 }

@@ -132,6 +132,48 @@ func TestClose_PeerNeverClosesIsBounded(t *testing.T) {
 	}
 }
 
+// TestClose_ReadDeadlineDoesNotMoveBound covers a caller that shares the read
+// deadline with the drain, as grpc-go does: neither a later deadline set during
+// the drain nor one that expired before it may change how long Close waits.
+func TestClose_ReadDeadlineDoesNotMoveBound(t *testing.T) {
+	const drain = 200 * time.Millisecond
+	for _, tc := range []struct {
+		name  string
+		setup func(c net.Conn)
+	}{
+		{"extended during the drain", func(c net.Conn) {
+			time.AfterFunc(drain/2, func() { _ = c.SetReadDeadline(time.Now().Add(2 * time.Second)) })
+		}},
+		{"expired before the drain", func(c net.Conn) {
+			_ = c.SetReadDeadline(time.Now().Add(-time.Second))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ln := listenLoopback(t)
+			release := make(chan struct{})
+			defer close(release)
+			go func() {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				defer c.Close()
+				<-release
+			}()
+
+			wrapped := Wrap(dialLoopback(t, ln.Addr().String()), drain)
+			tc.setup(wrapped)
+			start := time.Now()
+			if err := wrapped.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+			if elapsed := time.Since(start); elapsed < drain || elapsed > drain+time.Second {
+				t.Errorf("Close took %v, want about %v", elapsed, drain)
+			}
+		})
+	}
+}
+
 // TestClose_WithConcurrentReader mimics grpc-go, whose reader goroutine is
 // blocked in Read on the connection while Close runs.
 func TestClose_WithConcurrentReader(t *testing.T) {
