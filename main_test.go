@@ -48,6 +48,11 @@ func TestRPCHeadersSet(t *testing.T) {
 		{in: "key:", key: "key", value: ""},
 		{in: "novalue", wantErr: true},
 		{in: "", wantErr: true},
+		{in: ": value", wantErr: true},
+		{in: ":", wantErr: true},
+		{in: "   : value", wantErr: true},
+		{in: "bad key: value", wantErr: true},
+		{in: ":authority: foo", wantErr: true},
 	} {
 		h := rpcHeaders{MD: metadata.MD{}}
 		err := h.Set(tc.in)

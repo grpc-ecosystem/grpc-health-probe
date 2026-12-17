@@ -197,8 +197,18 @@ func (s *rpcHeaders) Set(value string) error {
 	if len(parts) != 2 {
 		return fmt.Errorf("invalid RPC header, expected 'key: value', got %q", value)
 	}
+	key := parts[0]
+	if key == "" {
+		return fmt.Errorf("invalid RPC header, empty key in %q", value)
+	}
+	for i := 0; i < len(key); i++ {
+		c := key[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.') {
+			return fmt.Errorf("invalid RPC header key %q, must only contain [0-9a-zA-Z._-]", key)
+		}
+	}
 	trimmed := strings.TrimLeftFunc(parts[1], unicode.IsSpace)
-	s.Append(parts[0], trimmed)
+	s.Append(key, trimmed)
 	return nil
 }
 
