@@ -48,6 +48,7 @@ var (
 	flConnTimeout   time.Duration
 	flRPCHeaders    = rpcHeaders{MD: make(metadata.MD)}
 	flRPCTimeout    time.Duration
+	flDrainBudget   time.Duration
 	flTLS           bool
 	flTLSNoVerify   bool
 	flTLSCACert     string
@@ -74,6 +75,18 @@ const (
 	StatusSpiffeFailed = 20
 )
 
+// defaultDrainBudget is how long after its start the probe may by default still
+// wait for the server to close the connection. Whoever runs the probe may kill
+// it after a timeout of its own: in Kubernetes that is a whole number of
+// seconds, one by default, and starting the process counts too. A check that
+// has used up the budget closes the connection right away instead of making
+// itself late, at the risk of a TCP reset. -drain-budget raises it for probes
+// that are given more time.
+const defaultDrainBudget = 750 * time.Millisecond
+
+// processStart is when the process started, or close to it.
+var processStart = time.Now()
+
 func init() {
 	flagSet := flag.NewFlagSet("", flag.ContinueOnError)
 	log.SetFlags(0)
@@ -84,6 +97,7 @@ func init() {
 	flagSet.DurationVar(&flConnTimeout, "connect-timeout", time.Second, "timeout for establishing connection")
 	flagSet.Var(&flRPCHeaders, "rpc-header", "additional RPC headers in 'name: value' format. May specify more than one via multiple flags.")
 	flagSet.DurationVar(&flRPCTimeout, "rpc-timeout", time.Second, "timeout for health check rpc")
+	flagSet.DurationVar(&flDrainBudget, "drain-budget", defaultDrainBudget, "how long after its start the probe may still wait for the server to close the connection; 0 never waits")
 	// tls settings
 	flagSet.BoolVar(&flTLS, "tls", false, "use TLS (default: false, INSECURE plaintext transport)")
 	flagSet.BoolVar(&flTLSNoVerify, "tls-no-verify", false, "(with -tls) don't verify the certificate (INSECURE) presented by the server (default: false)")
@@ -121,6 +135,9 @@ func init() {
 	if flRPCTimeout <= 0 {
 		argError("-rpc-timeout must be greater than zero (specified: %v)", flRPCTimeout)
 	}
+	if flDrainBudget < 0 {
+		argError("-drain-budget must not be negative (specified: %v)", flDrainBudget)
+	}
 	if flALTS && flSPIFFE {
 		argError("-alts and -spiffe are mutually incompatible")
 	}
@@ -154,7 +171,7 @@ func init() {
 
 	if flVerbose {
 		log.Printf("parsed options:")
-		log.Printf("> addr=%s conn_timeout=%v rpc_timeout=%v", flAddr, flConnTimeout, flRPCTimeout)
+		log.Printf("> addr=%s conn_timeout=%v rpc_timeout=%v drain_budget=%v", flAddr, flConnTimeout, flRPCTimeout, flDrainBudget)
 		if flRPCHeaders.Len() > 0 {
 			log.Printf("> headers: %s", flRPCHeaders)
 		}
@@ -280,26 +297,23 @@ func main() {
 	opts := []grpc.DialOption{
 		grpc.WithUserAgent(flUserAgent),
 		grpc.WithBlock(),
-		// End the connection with FIN/ACK rather than RST, so servers do not
-		// log "connection reset by peer" on every probe (#34).
-		grpc.WithContextDialer(gracefulconn.Dialer(gracefulconn.DefaultDrainTimeout)),
 	}
 	if flTLS && flSPIFFE {
 		log.Printf("-tls and -spiffe are mutually incompatible")
 		retcode = StatusInvalidArguments
 		return
 	}
+	var creds credentials.TransportCredentials
 	if flTLS {
-		creds, err := buildCredentials(flTLSNoVerify, flTLSCACert, flTLSClientCert, flTLSClientKey, flTLSServerName)
+		var err error
+		creds, err = buildCredentials(flTLSNoVerify, flTLSCACert, flTLSClientCert, flTLSClientKey, flTLSServerName)
 		if err != nil {
 			log.Printf("failed to initialize tls credentials. error=%v", err)
 			retcode = StatusInvalidArguments
 			return
 		}
-		opts = append(opts, grpc.WithTransportCredentials(creds))
 	} else if flALTS {
-		creds := alts.NewServerCreds(alts.DefaultServerOptions())
-		opts = append(opts, grpc.WithTransportCredentials(creds))
+		creds = alts.NewServerCreds(alts.DefaultServerOptions())
 	} else if flSPIFFE {
 		spiffeCtx, spiffeCancel := context.WithTimeout(ctx, flRPCTimeout)
 		defer spiffeCancel()
@@ -316,11 +330,18 @@ func main() {
 			}
 			log.Printf("SPIFFE Verifiable Identity Document (SVID): %q", svid.ID)
 		}
-		creds := credentials.NewTLS(tlsconfig.MTLSClientConfig(source, source, tlsconfig.AuthorizeAny()))
-		opts = append(opts, grpc.WithTransportCredentials(creds))
+		creds = credentials.NewTLS(tlsconfig.MTLSClientConfig(source, source, tlsconfig.AuthorizeAny()))
 	} else {
-		opts = append(opts, grpc.WithTransportCredentials(insecure.NewCredentials()))
+		creds = insecure.NewCredentials()
 	}
+	// End the connection with FIN/ACK rather than RST, so servers do not log
+	// "connection reset by peer" on every probe (#34). Until the connection is
+	// up, closing one never waits for the server: the deadline for that has
+	// already passed. grpc-go also closes a connection whose handshake failed
+	// and only then retries, so waiting there could use up the connect timeout.
+	gracefulCreds := gracefulconn.NewCredentials(creds, gracefulconn.DefaultDrainTimeout)
+	gracefulCreds.SetDrainDeadline(processStart)
+	opts = append(opts, grpc.WithTransportCredentials(gracefulCreds))
 
 	if flGZIP {
 		opts = append(opts,
@@ -354,6 +375,14 @@ func main() {
 	rpcStart := time.Now()
 	rpcCtx, rpcCancel := context.WithTimeout(ctx, flRPCTimeout)
 	defer rpcCancel()
+	// From here on, closing the connection waits for the server to close it too.
+	// That is optional, so it must not hold back the result of the check past
+	// the RPC deadline or the budget.
+	drainDeadline := processStart.Add(flDrainBudget)
+	if d, ok := rpcCtx.Deadline(); ok && d.Before(drainDeadline) {
+		drainDeadline = d
+	}
+	gracefulCreds.SetDrainDeadline(drainDeadline)
 	rpcCtx = metadata.NewOutgoingContext(rpcCtx, flRPCHeaders.MD)
 	resp, err := healthpb.NewHealthClient(conn).Check(rpcCtx,
 		&healthpb.HealthCheckRequest{

@@ -27,6 +27,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"google.golang.org/grpc/credentials/insecure"
 )
 
 // TestClose_UnreadDataIsNotAReset is the graceful counterpart of closing with
@@ -174,6 +176,50 @@ func TestClose_ReadDeadlineDoesNotMoveBound(t *testing.T) {
 	}
 }
 
+// TestCredentials_DrainDeadline checks that a drain ends at the drain deadline
+// or after the drain timeout, whichever comes first, also for a connection made
+// with a clone of the credentials, as grpc-go may do.
+func TestCredentials_DrainDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		drainTimeout time.Duration
+		deadline     time.Duration // from the start of Close
+		want         time.Duration
+	}{
+		{"deadline first", 2 * time.Second, 200 * time.Millisecond, 200 * time.Millisecond},
+		{"timeout first", 200 * time.Millisecond, 2 * time.Second, 200 * time.Millisecond},
+		{"deadline passed", 2 * time.Second, -time.Second, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ln := listenLoopback(t)
+			release := make(chan struct{})
+			defer close(release)
+			go func() {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				defer c.Close()
+				<-release
+			}()
+
+			creds := NewCredentials(insecure.NewCredentials(), tc.drainTimeout)
+			c, _, err := creds.Clone().ClientHandshake(context.Background(), "", dialLoopback(t, ln.Addr().String()))
+			if err != nil {
+				t.Fatalf("handshake: %v", err)
+			}
+			start := time.Now()
+			creds.SetDrainDeadline(start.Add(tc.deadline)) // after connecting, as the probe does
+			if err := c.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+			if elapsed := time.Since(start); elapsed < tc.want || elapsed > tc.want+time.Second {
+				t.Errorf("Close took %v, want about %v", elapsed, tc.want)
+			}
+		})
+	}
+}
+
 // TestClose_WithConcurrentReader mimics grpc-go, whose reader goroutine is
 // blocked in Read on the connection while Close runs.
 func TestClose_WithConcurrentReader(t *testing.T) {
@@ -257,49 +303,7 @@ func TestClose_Idempotent(t *testing.T) {
 	}
 }
 
-func TestParseAddr(t *testing.T) {
-	for _, tc := range []struct{ in, network, address string }{
-		{"127.0.0.1:1", "tcp", "127.0.0.1:1"},
-		{"[::1]:1", "tcp", "[::1]:1"},
-		{"example.com:443", "tcp", "example.com:443"},
-		{"unix:///tmp/s.sock", "unix", "/tmp/s.sock"},
-		{"unix:rel/s.sock", "unix", "rel/s.sock"},
-		{"\x00abstract", "unix", "\x00abstract"},
-	} {
-		network, address := parseAddr(tc.in)
-		if network != tc.network || address != tc.address {
-			t.Errorf("parseAddr(%q) = (%q, %q), want (%q, %q)", tc.in, network, address, tc.network, tc.address)
-		}
-	}
-}
-
-func TestDialer_TCP(t *testing.T) {
-	ln := listenLoopback(t)
-	serverErr := make(chan error, 1)
-	go func() {
-		c, err := ln.Accept()
-		if err != nil {
-			serverErr <- err
-			return
-		}
-		defer c.Close()
-		_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
-		_, err = c.Read(make([]byte, 16))
-		serverErr <- err
-	}()
-	c, err := Dialer(time.Second)(context.Background(), ln.Addr().String())
-	if err != nil {
-		t.Fatalf("dial: %v", err)
-	}
-	if err := c.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
-	if err := <-serverErr; !errors.Is(err, io.EOF) {
-		t.Fatalf("server read: got %v, want EOF", err)
-	}
-}
-
-func TestDialer_Unix(t *testing.T) {
+func TestClose_Unix(t *testing.T) {
 	dir, err := os.MkdirTemp("", "gc")
 	if err != nil {
 		t.Fatal(err)
@@ -326,12 +330,11 @@ func TestDialer_Unix(t *testing.T) {
 		_, err = c.Read(make([]byte, 16))
 		serverErr <- err
 	}()
-	// grpc-go hands "unix://" + absolute path to a custom dialer.
-	c, err := Dialer(time.Second)(context.Background(), "unix://"+path)
+	c, err := net.Dial("unix", path)
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}
-	if err := c.Close(); err != nil {
+	if err := Wrap(c, time.Second).Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
 	if err := <-serverErr; !errors.Is(err, io.EOF) {

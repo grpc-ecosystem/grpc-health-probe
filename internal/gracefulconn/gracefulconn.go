@@ -20,8 +20,8 @@
 // is gone (every OS). Both happen at the end of a health check: the server
 // answers the client's GOAWAY or TLS close_notify, and the client has already
 // closed. grpc-go's ClientConn.Close does a hard close of the socket and offers
-// no hook to change that, but grpc.WithContextDialer lets the caller own the
-// net.Conn. This package half-closes the socket (sending FIN), drains whatever
+// no hook to change that, but it passes the net.Conn through the transport
+// credentials, which may replace it. This package half-closes the socket (sending FIN), drains whatever
 // the peer still sends until its FIN arrives, and only then closes.
 //
 // See https://github.com/grpc-ecosystem/grpc-health-probe/issues/34.
@@ -31,52 +31,78 @@ import (
 	"context"
 	"io"
 	"net"
-	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"google.golang.org/grpc/credentials"
 )
 
 // DefaultDrainTimeout bounds how long Close waits for the peer's FIN after
 // sending ours. A well-behaved server closes as soon as it reads EOF, so the
-// wait is one round trip. The bound only matters for a peer that never closes.
+// wait is one round trip. The bound matters for a peer that closes late or
+// never, which may still have answered the health check: the wait then delays
+// the result of a successful check. See Credentials.SetDrainDeadline.
 const DefaultDrainTimeout = 500 * time.Millisecond
 
-// Dialer returns a dial function for grpc.WithContextDialer whose connections
-// close gracefully. It accepts the address forms grpc-go hands to a custom
-// dialer: "host:port", "unix://absolute-path", "unix:relative-path", and an
-// abstract socket name starting with a NUL byte.
-func Dialer(drainTimeout time.Duration) func(ctx context.Context, addr string) (net.Conn, error) {
-	return func(ctx context.Context, addr string) (net.Conn, error) {
-		network, address := parseAddr(addr)
-		c, err := (&net.Dialer{}).DialContext(ctx, network, address)
-		if err != nil {
-			return nil, err
-		}
-		return Wrap(c, drainTimeout), nil
+// Credentials wraps the transport credentials of a grpc-go client so that its
+// connections close gracefully. Create it with NewCredentials.
+//
+// The handshake is where grpc-go hands the raw connection to its caller's code.
+// Wrapping the connection there, rather than in a custom dialer, keeps grpc-go's
+// own dialer and with it the support for CONNECT proxies (HTTPS_PROXY).
+type Credentials struct {
+	credentials.TransportCredentials
+	limit *limit // shared with the clones that grpc-go makes
+}
+
+// NewCredentials returns creds with connections that drain for at most
+// drainTimeout when they are closed.
+func NewCredentials(creds credentials.TransportCredentials, drainTimeout time.Duration) *Credentials {
+	return &Credentials{TransportCredentials: creds, limit: &limit{timeout: drainTimeout}}
+}
+
+// SetDrainDeadline makes every drain that starts after the call end by t, even
+// if the drain timeout has not passed yet. It applies to connections that are
+// already open, so the caller can set it once it knows its own deadline.
+func (c *Credentials) SetDrainDeadline(t time.Time) {
+	c.limit.deadline.Store(&t)
+}
+
+// ClientHandshake implements credentials.TransportCredentials.
+func (c *Credentials) ClientHandshake(ctx context.Context, authority string, rawConn net.Conn) (net.Conn, credentials.AuthInfo, error) {
+	return c.TransportCredentials.ClientHandshake(ctx, authority, &conn{Conn: rawConn, drainLimit: c.limit.get})
+}
+
+// Clone implements credentials.TransportCredentials.
+func (c *Credentials) Clone() credentials.TransportCredentials {
+	return &Credentials{TransportCredentials: c.TransportCredentials.Clone(), limit: c.limit}
+}
+
+type limit struct {
+	timeout  time.Duration
+	deadline atomic.Pointer[time.Time]
+}
+
+// get returns how long a drain that starts now may take. It is zero or negative
+// once the deadline has passed.
+func (l *limit) get() time.Duration {
+	if t := l.deadline.Load(); t != nil {
+		return min(l.timeout, time.Until(*t))
 	}
+	return l.timeout
 }
 
 // Wrap returns c with a graceful Close. Connections without CloseWrite (for
-// example net.Pipe) are closed normally.
+// example net.Pipe, or grpc-go's own wrapper around a proxied connection whose
+// server sent data right behind the proxy's response) are closed normally.
 func Wrap(c net.Conn, drainTimeout time.Duration) net.Conn {
-	return &conn{Conn: c, drainTimeout: drainTimeout}
-}
-
-func parseAddr(addr string) (network, address string) {
-	switch {
-	case strings.HasPrefix(addr, "unix://"):
-		return "unix", strings.TrimPrefix(addr, "unix://")
-	case strings.HasPrefix(addr, "unix:"):
-		return "unix", strings.TrimPrefix(addr, "unix:")
-	case strings.HasPrefix(addr, "\x00"):
-		return "unix", addr
-	}
-	return "tcp", addr
+	return &conn{Conn: c, drainLimit: func() time.Duration { return drainTimeout }}
 }
 
 type conn struct {
 	net.Conn
-	drainTimeout time.Duration
+	drainLimit func() time.Duration // asked when the drain starts
 
 	once     sync.Once
 	closeErr error
@@ -87,7 +113,7 @@ type closeWriter interface {
 }
 
 // Close half-closes the connection, drains it until the peer closes its side
-// or drainTimeout passes, then closes the socket. It is safe to call while
+// or the drain limit passes, then closes the socket. It is safe to call while
 // another goroutine is blocked in Read on the same connection: both readers
 // observe the peer's EOF, and the final close unblocks whatever remains.
 func (c *conn) Close() error {
@@ -101,7 +127,7 @@ func (c *conn) Close() error {
 				// also when its reader fails. So a timer enforces the bound, and
 				// a deadline left from before must not cut the drain short.
 				_ = c.Conn.SetReadDeadline(time.Time{})
-				timer := time.AfterFunc(c.drainTimeout, func() { _ = closeSocket() })
+				timer := time.AfterFunc(c.drainLimit(), func() { _ = closeSocket() })
 				_, _ = io.Copy(io.Discard, c.Conn)
 				timer.Stop()
 			}

@@ -147,15 +147,20 @@ environment variable.
 | **`-v`**    | verbose logs (default: false) |
 | **`-connect-timeout`** | timeout for establishing connection |
 | **`-rpc-timeout`** | timeout for health check rpc |
+| **`-drain-budget`** | how long after its start the probe may still wait for the server to close the connection (default: 750ms, 0 never waits) |
 | **`-rpc-header`** | sends metadata in the RPC request context (default: empty map) |
 | **`-user-agent`** | user-agent header value of health check requests (default: grpc_health_probe) |
 | **`-service`** | service name to check (default: "") - empty string is convention for server health |
 | **`-gzip`** | use GZIPCompressor for requests and GZIPDecompressor for response (default: false) |
 | **`-version`** | print the probe version and exit |
 
-The probe connects directly to `-addr`, given as `host:port` or as a
-`unix:` socket path. `HTTP_PROXY`/`HTTPS_PROXY` environment variables are not
-honoured.
+After the check, the probe waits up to 500ms for the server to close the
+connection, so that the server doesn't see a TCP reset. It stops waiting at
+`-drain-budget` or at the RPC timeout, whichever comes first. The default budget
+suits a probe that has to finish within one second, the default `timeoutSeconds`
+in Kubernetes. If your server takes longer to answer and the probe is given more
+time, raise the budget to a little less than that time, for example
+`-rpc-timeout=3s -drain-budget=3500ms` with `timeoutSeconds: 4`.
 
 **Example:**
 

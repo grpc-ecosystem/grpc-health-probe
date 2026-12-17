@@ -35,19 +35,14 @@ func TestClose_GRPCDoesNotExtendDrain(t *testing.T) {
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
-	open := &keepOpenListener{Listener: ln, conns: make(chan net.Conn, 1)}
 	srv := grpc.NewServer()
 	healthpb.RegisterHealthServer(srv, health.NewServer())
-	go func() { _ = srv.Serve(open) }()
-	t.Cleanup(func() {
-		srv.Stop()
-		_ = (<-open.conns).Close()
-	})
+	go func() { _ = srv.Serve(&noFINListener{Listener: ln, t: t}) }()
+	t.Cleanup(srv.Stop)
 
 	const drain = 200 * time.Millisecond
 	cc, err := grpc.NewClient("passthrough:///"+ln.Addr().String(),
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
-		grpc.WithContextDialer(Dialer(drain)))
+		grpc.WithTransportCredentials(NewCredentials(insecure.NewCredentials(), drain)))
 	if err != nil {
 		t.Fatalf("new client: %v", err)
 	}
@@ -66,22 +61,22 @@ func TestClose_GRPCDoesNotExtendDrain(t *testing.T) {
 	}
 }
 
-// keepOpenListener accepts connections whose Close leaves the socket open, so
-// the client never sees a FIN. It hands the first real connection to conns.
-type keepOpenListener struct {
+// noFINListener accepts connections whose sockets stay open until the test
+// ends, even after the server has closed them.
+type noFINListener struct {
 	net.Listener
-	conns chan net.Conn
+	t *testing.T
 }
 
-func (l *keepOpenListener) Accept() (net.Conn, error) {
+func (l *noFINListener) Accept() (net.Conn, error) {
 	c, err := l.Listener.Accept()
 	if err != nil {
 		return nil, err
 	}
-	l.conns <- c
-	return keepOpenConn{c}, nil
+	l.t.Cleanup(func() { _ = c.Close() })
+	return noFINConn{c}, nil
 }
 
-type keepOpenConn struct{ net.Conn }
+type noFINConn struct{ net.Conn }
 
-func (keepOpenConn) Close() error { return nil }
+func (noFINConn) Close() error { return nil }
