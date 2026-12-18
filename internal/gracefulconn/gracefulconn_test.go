@@ -149,6 +149,15 @@ func TestClose_ReadDeadlineDoesNotMoveBound(t *testing.T) {
 		{"expired before the drain", func(c net.Conn) {
 			_ = c.SetReadDeadline(time.Now().Add(-time.Second))
 		}},
+		{"shortened during the drain", func(c net.Conn) {
+			time.AfterFunc(drain/8, func() { _ = c.SetReadDeadline(time.Now().Add(drain / 4)) })
+		}},
+		{"expired during the drain", func(c net.Conn) {
+			time.AfterFunc(drain/8, func() { _ = c.SetReadDeadline(time.Now().Add(-time.Second)) })
+		}},
+		{"SetDeadline shortened during the drain", func(c net.Conn) {
+			time.AfterFunc(drain/8, func() { _ = c.SetDeadline(time.Now().Add(drain / 4)) })
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ln := listenLoopback(t)
@@ -171,6 +180,9 @@ func TestClose_ReadDeadlineDoesNotMoveBound(t *testing.T) {
 			}
 			if elapsed := time.Since(start); elapsed < drain || elapsed > drain+time.Second {
 				t.Errorf("Close took %v, want about %v", elapsed, drain)
+			}
+			if err := wrapped.SetReadDeadline(time.Now()); err == nil {
+				t.Errorf("SetReadDeadline after Close succeeded, want error")
 			}
 		})
 	}
