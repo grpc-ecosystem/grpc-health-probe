@@ -121,6 +121,10 @@ func init() {
 		os.Exit(StatusInvalidArguments)
 	}
 
+	if flagSet.NArg() > 0 {
+		argError("unexpected positional arguments: %v", flagSet.Args())
+	}
+
 	if flVersion {
 		fmt.Println(probeVersion())
 		os.Exit(0)
