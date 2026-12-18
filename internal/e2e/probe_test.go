@@ -85,11 +85,27 @@ func TestInvalidArguments(t *testing.T) {
 		{args: []string{"-addr", "x:1", "-tls", "-spiffe"}, want: "-tls and -spiffe are mutually incompatible"},
 		{args: []string{"-addr", "x:1", "-rpc-header", "novalue"}, want: "invalid RPC header"},
 		{args: []string{"-addr", "x:1", "-no-such-flag"}, want: "flag provided but not defined"},
+		{args: []string{"-addr", "x:1", "extra"}, want: "unexpected positional arguments"},
+		{args: []string{"-addr", "x:1", "-v", "true", "-service", "svc-down"}, want: "unexpected positional arguments"},
+		{args: []string{"-addr", "x:1", "-tls", "false"}, want: "unexpected positional arguments"},
+		{args: []string{"-version", "extra"}, want: "unexpected positional arguments"},
 	} {
 		code, out := runProbe(t, tc.args...)
 		if code != exitInvalidArguments || !strings.Contains(out, tc.want) {
 			t.Errorf("%q: exit %d, want %d with %q; output:\n%s", tc.args, code, exitInvalidArguments, tc.want, out)
 		}
+	}
+}
+
+func TestPositionalArgsDoNotCauseFalseHealthyProbe(t *testing.T) {
+	h := health.NewServer()
+	h.SetServingStatus("", healthpb.HealthCheckResponse_SERVING)
+	h.SetServingStatus("svc-down", healthpb.HealthCheckResponse_NOT_SERVING)
+	srv := startHealthServer(t, serverConfig{handler: h})
+
+	code, out := runProbe(t, "-addr", srv.addr, "-v", "true", "-service", "svc-down")
+	if code != exitInvalidArguments || !strings.Contains(out, "unexpected positional arguments") {
+		t.Fatalf("exit %d, want %d with unexpected positional arguments; output:\n%s", code, exitInvalidArguments, out)
 	}
 }
 
