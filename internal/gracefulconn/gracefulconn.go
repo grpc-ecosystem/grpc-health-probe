@@ -104,8 +104,29 @@ type conn struct {
 	net.Conn
 	drainLimit func() time.Duration // asked when the drain starts
 
+	mu       sync.Mutex
+	draining bool
+
 	once     sync.Once
 	closeErr error
+}
+
+func (c *conn) SetReadDeadline(t time.Time) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.draining {
+		return nil
+	}
+	return c.Conn.SetReadDeadline(t)
+}
+
+func (c *conn) SetDeadline(t time.Time) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.draining {
+		return c.Conn.SetWriteDeadline(t)
+	}
+	return c.Conn.SetDeadline(t)
 }
 
 type closeWriter interface {
@@ -125,14 +146,21 @@ func (c *conn) Close() error {
 				// The caller shares the read deadline and may move it during the
 				// drain: grpc-go sets it a second ahead on every transport close,
 				// also when its reader fails. So a timer enforces the bound, and
-				// a deadline left from before must not cut the drain short.
+				// a deadline left from before or updated during the drain must not
+				// cut it short.
+				c.mu.Lock()
+				c.draining = true
 				_ = c.Conn.SetReadDeadline(time.Time{})
+				c.mu.Unlock()
 				timer := time.AfterFunc(c.drainLimit(), func() { _ = closeSocket() })
 				_, _ = io.Copy(io.Discard, c.Conn)
 				timer.Stop()
 			}
 		}
 		c.closeErr = closeSocket()
+		c.mu.Lock()
+		c.draining = false
+		c.mu.Unlock()
 	})
 	return c.closeErr
 }
