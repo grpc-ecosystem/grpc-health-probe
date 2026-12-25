@@ -5,7 +5,7 @@ go 1.26.0
 toolchain go1.27.5
 
 require (
-	github.com/spiffe/go-spiffe/v2 v2.10.0
+	github.com/spiffe/go-spiffe/v2 v2.11.0
 	google.golang.org/grpc v1.86.0
 )
 
